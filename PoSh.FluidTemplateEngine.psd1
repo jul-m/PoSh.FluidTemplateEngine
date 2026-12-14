@@ -6,7 +6,7 @@
     CompanyName = 'jul-m'
     Copyright = 'Apache License 2.0'
     Description = 'A PowerShell module for easy rendering of Liquid templates using the high-performance Fluid .NET library.'
-    PowerShellVersion = '7.0'
+    PowerShellVersion = '7.4'
     DotNetFrameworkVersion = '8.0'
     CLRVersion = '8.0'
 

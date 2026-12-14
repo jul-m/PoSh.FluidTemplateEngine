@@ -19,8 +19,8 @@ internal sealed class ScriptBlockBinaryExpression(
         var leftValue = await Left.EvaluateAsync(context);
         var rightValue = await Right.EvaluateAsync(context);
 
-        var leftObj = leftValue.ToObjectValue();
-        var rightObj = rightValue.ToObjectValue();
+        var leftObj = leftValue.ToObjectValue(context);
+        var rightObj = rightValue.ToObjectValue(context);
 
         var result = _scriptBlock.InvokeReturnAsIs(leftObj, rightObj);
         var boolResult = LanguagePrimitives.IsTrue(result);

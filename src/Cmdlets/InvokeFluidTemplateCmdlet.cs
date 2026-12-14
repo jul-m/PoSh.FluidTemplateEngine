@@ -66,7 +66,7 @@ public sealed class InvokeFluidTemplateCmdlet : PSCmdlet
             var context = new TemplateContext(options);
             foreach (var kvp in modelDict)
             {
-                context.SetValue(kvp.Key, kvp.Value);
+                context.SetValue(kvp.Key, kvp.Value!);
             }
 
             using var writer = new StringWriter();
