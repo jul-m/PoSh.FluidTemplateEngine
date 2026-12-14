@@ -6,6 +6,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using Fluid;
 using Fluid.Ast;
+using Fluid.Utils;
 using Fluid.Values;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.FileProviders.Physical;
@@ -126,95 +127,91 @@ internal static class FluidManager
                     new ScriptBlockBinaryExpression(left, right, scriptBlock);
             }
 
-            _options = new TemplateOptions
-            {
-                MaxSteps = config.MaxSteps ?? 0,
-                Trimming = config.Trimming,
-                Greedy = config.Greedy,
-                ModelNamesComparer = ResolveModelNamesComparer(config.ModelNamesComparer)
-            };
-
-            if (!string.IsNullOrWhiteSpace(config.CultureName))
-            {
-                _options.CultureInfo = new CultureInfo(config.CultureName);
-            }
-
-            if (!string.IsNullOrWhiteSpace(config.TimeZoneId))
-            {
-                _options.TimeZone = TimeZoneInfo.FindSystemTimeZoneById(config.TimeZoneId);
-            }
-
-            _options.MemberAccessStrategy.IgnoreCasing = config.IgnoreMemberCasing;
-            ApplyMemberAccessRegistrations(_options.MemberAccessStrategy, config.MemberAccess);
-
-            ApplyJsonOptions(_options, config);
-
-            _options.Undefined = config.StrictVariables
-                ? name => throw new InvalidOperationException($"Undefined variable '{name}'")
-                : name =>
-                {
-                    if (!string.IsNullOrWhiteSpace(config.UndefinedFormat))
-                    {
-                        var text = config.UndefinedFormat.Replace("{name}", name, StringComparison.Ordinal);
-                        return ValueTask.FromResult<FluidValue>(new StringValue(text));
-                    }
-
-                    return ValueTask.FromResult<FluidValue>(NilValue.Instance);
-                };
-
-            if (config.MaxRecursion is > 0)
-            {
-                _options.MaxRecursion = config.MaxRecursion.Value;
-            }
-
-            if (!string.IsNullOrWhiteSpace(templateRoot) && Directory.Exists(templateRoot))
-            {
-                IFileProvider fileProvider = new PhysicalFileProvider(templateRoot);
-                _options.FileProvider = fileProvider;
-            }
-
-            foreach (var kvp in RegisteredScriptFilters)
-            {
-                _options.Filters.AddFilter(kvp.Key, kvp.Value);
-            }
-
-            // Enforce StrictFilters for templates loaded via include/render by validating cached templates.
-            if (_options.TemplateCache != null)
-            {
-                _options.TemplateCache = new ValidatingTemplateCache(
-                    inner: _options.TemplateCache,
-                    filters: _options.Filters,
-                    strictFiltersEnabled: () => FluidModuleConfiguration.GetInstance(sessionState).StrictFilters
-                );
-            }
+            _options = BuildOptions(sessionState, config, templateRoot, ResolveModelNamesComparer(config.ModelNamesComparer));
 
             _engineKey = engineKey;
             return (_parser, _options);
         }
     }
 
-    private static void ApplyMemberAccessRegistrations(
-        MemberAccessStrategy strategy,
-        IReadOnlyList<MemberAccessRegistration> registrations)
+    private static TemplateOptions BuildOptions(
+        SessionState sessionState,
+        FluidModuleConfiguration config,
+        string? templateRoot,
+        StringComparer modelNamesComparer)
     {
-        if (registrations.Count == 0)
+        var registrations = config.MemberAccess
+            .Select(r => (ResolveType(r.TypeName), r.Members))
+            .ToArray();
+        var ignoreCasing = config.IgnoreMemberCasing;
+
+        var builder = new TemplateOptionsBuilder()
+            .WithMaxSteps(config.MaxSteps ?? 0)
+            .WithTrimming(config.Trimming)
+            .WithGreedy(config.Greedy)
+            .WithModelNamesComparer(modelNamesComparer)
+            .WithMemberAccessStrategy(() => new AllowListMemberAccessStrategy(registrations, ignoreCasing))
+            .WithJsonSerializerOptions(new JsonSerializerOptions
+            {
+                WriteIndented = config.JsonIndented,
+                Encoder = config.JsonRelaxedEscaping
+                    ? JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+                    : JavaScriptEncoder.Default,
+            });
+
+        TemplateOptions.UndefinedDelegate undefined = (name, _) =>
         {
-            return;
+            if (config.StrictVariables)
+            {
+                throw new InvalidOperationException($"Undefined variable '{name}'");
+            }
+
+            if (!string.IsNullOrWhiteSpace(config.UndefinedFormat))
+            {
+                var text = config.UndefinedFormat.Replace("{name}", name, StringComparison.Ordinal);
+                return ValueTask.FromResult<FluidValue>(StringValue.Create(text));
+            }
+
+            return ValueTask.FromResult<FluidValue>(NilValue.Instance);
+        };
+        builder.WithUndefined(undefined);
+
+        if (!string.IsNullOrWhiteSpace(config.CultureName))
+        {
+            builder.WithCultureInfo(new CultureInfo(config.CultureName));
         }
 
-        foreach (var registration in registrations)
+        if (!string.IsNullOrWhiteSpace(config.TimeZoneId))
         {
-            var type = ResolveType(registration.TypeName);
-
-            if (registration.Members is { Count: > 0 })
-            {
-                strategy.Register(type, registration.Members.ToArray());
-            }
-            else
-            {
-                strategy.Register(type);
-            }
+            builder.WithTimeZone(TimeZoneInfo.FindSystemTimeZoneById(config.TimeZoneId));
         }
+
+        if (config.MaxRecursion is > 0)
+        {
+            builder.WithMaxRecursion(config.MaxRecursion.Value);
+        }
+
+        if (!string.IsNullOrWhiteSpace(templateRoot) && Directory.Exists(templateRoot))
+        {
+            builder.WithFileProvider(new FileProviderTemplateFileProvider(new PhysicalFileProvider(templateRoot)));
+        }
+
+        foreach (var kvp in RegisteredScriptFilters)
+        {
+            builder.AddFilter(kvp.Key, kvp.Value);
+        }
+
+        var options = builder.Build();
+
+        // Enforce StrictFilters for templates loaded via include/render by validating cached templates.
+        var filters = options.Filters;
+        return options.ToBuilder()
+            .WithTemplateCache(new ValidatingTemplateCache(
+                inner: options.TemplateCache,
+                filters: filters,
+                strictFiltersEnabled: () => FluidModuleConfiguration.GetInstance(sessionState).StrictFilters
+            ))
+            .Build();
     }
 
     private static Type ResolveType(string typeName)
@@ -235,24 +232,6 @@ internal static class FluidManager
         }
 
         throw new InvalidOperationException($"Unable to resolve .NET type '{typeName}'.");
-    }
-
-    private static void ApplyJsonOptions(TemplateOptions options, FluidModuleConfiguration config)
-    {
-        JsonSerializerOptions? jsonOptions = options.JsonSerializerOptions;
-        if (jsonOptions == null)
-        {
-            jsonOptions = new JsonSerializerOptions();
-            options.JsonSerializerOptions = jsonOptions;
-        }
-
-        jsonOptions.WriteIndented = config.JsonIndented;
-
-        var encoder = config.JsonRelaxedEscaping
-            ? JavaScriptEncoder.UnsafeRelaxedJsonEscaping
-            : JavaScriptEncoder.Default;
-
-        jsonOptions.Encoder = encoder;
     }
 
     public static void ValidateStrictFiltersIfEnabled(
@@ -278,11 +257,11 @@ internal static class FluidManager
 
         RegisteredScriptFilters[name] = (input, arguments, context) =>
         {
-            var args = new List<object?> { FluidValueToObject(input) };
+            var args = new List<object?> { input.ToObjectValue(context) };
 
             for (var i = 0; i < arguments.Count; i++)
             {
-                args.Add(FluidValueToObject(arguments.At(i)));
+                args.Add(arguments.At(i).ToObjectValue(context));
             }
 
             var result = scriptBlock.InvokeReturnAsIs(args.ToArray());
@@ -294,11 +273,6 @@ internal static class FluidManager
         {
             _engineKey = null;
         }
-    }
-
-    private static object? FluidValueToObject(FluidValue value)
-    {
-        return value.ToObjectValue();
     }
 
     public static void RegisterCustomTag(string name, LiquidTagType type, ScriptBlock scriptBlock)
@@ -374,7 +348,7 @@ internal static class FluidManager
                 parser.RegisterExpressionTag(reg.Name, async (expression, writer, encoder, context) =>
                 {
                     var fluidValue = await expression.EvaluateAsync(context);
-                    var value = fluidValue.ToObjectValue();
+                    var value = fluidValue.ToObjectValue(context);
                     var result = reg.ScriptBlock.InvokeReturnAsIs(value);
                     var text = result?.ToString() ?? string.Empty;
                     writer.Write(text);
@@ -387,6 +361,20 @@ internal static class FluidManager
         }
     }
 
+    private static async ValueTask<string> RenderBodyAsync(
+        IReadOnlyList<Statement> statements,
+        TextEncoder encoder,
+        Fluid.TemplateContext context)
+    {
+        using var writer = new StringWriter();
+        await using (var output = new TextWriterFluidOutput(writer, bufferSize: 1024, leaveOpen: true))
+        {
+            await statements.RenderStatementsAsync(output, encoder, context);
+        }
+
+        return writer.ToString();
+    }
+
     private static void ApplyCustomBlock(FluidParser parser, CustomBlockRegistration reg)
     {
         switch (reg.Type)
@@ -394,9 +382,7 @@ internal static class FluidManager
             case LiquidTagType.Empty:
                 parser.RegisterEmptyBlock(reg.Name, async (statements, writer, encoder, context) =>
                 {
-                    using var bodyWriter = new StringWriter();
-                    await statements.RenderStatementsAsync(bodyWriter, encoder, context);
-                    var body = bodyWriter.ToString();
+                    var body = await RenderBodyAsync(statements, encoder, context);
 
                     var result = reg.ScriptBlock.InvokeReturnAsIs(body);
                     var text = result?.ToString() ?? string.Empty;
@@ -408,9 +394,7 @@ internal static class FluidManager
             case LiquidTagType.Identifier:
                 parser.RegisterIdentifierBlock(reg.Name, async (identifier, statements, writer, encoder, context) =>
                 {
-                    using var bodyWriter = new StringWriter();
-                    await statements.RenderStatementsAsync(bodyWriter, encoder, context);
-                    var body = bodyWriter.ToString();
+                    var body = await RenderBodyAsync(statements, encoder, context);
 
                     var result = reg.ScriptBlock.InvokeReturnAsIs(identifier, body);
                     var text = result?.ToString() ?? string.Empty;
@@ -423,11 +407,9 @@ internal static class FluidManager
                 parser.RegisterExpressionBlock(reg.Name, async (expression, statements, writer, encoder, context) =>
                 {
                     var fluidValue = await expression.EvaluateAsync(context);
-                    var value = fluidValue.ToObjectValue();
+                    var value = fluidValue.ToObjectValue(context);
 
-                    using var bodyWriter = new StringWriter();
-                    await statements.RenderStatementsAsync(bodyWriter, encoder, context);
-                    var body = bodyWriter.ToString();
+                    var body = await RenderBodyAsync(statements, encoder, context);
 
                     var result = reg.ScriptBlock.InvokeReturnAsIs(value, body);
                     var text = result?.ToString() ?? string.Empty;

@@ -20,3 +20,9 @@ updates:
       dotnet:
         patterns:
           - "*"
+    ignore:
+      # Newer major/minor releases drop the net8.0 target framework of the module.
+      - dependency-name: "System.Management.Automation"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "Microsoft.Extensions.FileProviders.Physical"
+        update-types: ["version-update:semver-major"]

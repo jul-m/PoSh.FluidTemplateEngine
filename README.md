@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/jul-m/PoSh.FluidTemplateEngine/actions/workflows/ci.yml/badge.svg)](https://github.com/jul-m/PoSh.FluidTemplateEngine/actions/workflows/ci.yml)
 [![PowerShell Gallery](https://img.shields.io/powershellgallery/v/PoSh.FluidTemplateEngine?style=flat-square&label=PSGallery)](https://www.powershellgallery.com/packages/PoSh.FluidTemplateEngine)
-[![PowerShell 7.0+](https://img.shields.io/badge/PowerShell-7.0+-blue?style=flat-square)](https://github.com/PowerShell/PowerShell)
+[![PowerShell 7.4+](https://img.shields.io/badge/PowerShell-7.4+-blue?style=flat-square)](https://github.com/PowerShell/PowerShell)
 [![.NET 8.0+](https://img.shields.io/badge/.NET-8.0+-512bd4?style=flat-square)](https://dotnet.microsoft.com/)
 [![License](https://img.shields.io/badge/License-Apache%202.0-green?style=flat-square)](LICENSE)
 
@@ -43,8 +43,11 @@ Render from strings or files, extend Liquid with PowerShell-backed filters, tags
 
 ## Prerequisites
 
-- **PowerShell 7.0+**
+- **PowerShell 7.4+**
 - **.NET 8.0+** runtime
+
+> PowerShell 7.4 (.NET 8) stays supported for as long as [Fluid](https://github.com/sebastienros/fluid) works on .NET 8,
+> although Microsoft ended support for both on November 10, 2026.
 
 ## Installation
 

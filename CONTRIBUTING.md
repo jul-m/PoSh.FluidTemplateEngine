@@ -49,7 +49,7 @@ allowing independent hot‑fixes and improvements.
 
 ### Prerequisites
 
-- [PowerShell 7.0+](https://github.com/PowerShell/PowerShell)
+- [PowerShell 7.4+](https://github.com/PowerShell/PowerShell)
 - [.NET 8.0 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)
 - [Pester 5](https://pester.dev/) (for running tests)
 
