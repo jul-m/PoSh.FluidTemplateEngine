@@ -1,7 +1,8 @@
 name: Release
 
 run-name: >-
-  ${{ inputs.prerelease-name != '' && format('Prerelease {0}', inputs.prerelease-name) || 'Release' }}
+  ${{ inputs.resume-tag != '' && format('Resume {0}', inputs.resume-tag)
+  || inputs.prerelease-name != '' && format('Prerelease {0}', inputs.prerelease-name) || 'Release' }}
   #${{ github.run_number }}${{ inputs.publish-psgallery && ' and publish PSGallery' || '' }}
 
 on:
@@ -14,13 +15,17 @@ on:
       publish-psgallery:
         description: 'Publish the resulting module to PowerShell Gallery?'
         type: boolean
+      resume-tag:
+        description: 'Existing tag to finish releasing after a failed run (e.g. "3.0.1"). No new version is created.'
+        required: false
+        default: ''
 
 permissions:
   contents: write
 
 jobs:
-  build:
-    name: Build Module
+  build-release:
+    name: Build & Release Module
     runs-on: ubuntu-latest
     environment: release
     outputs:
@@ -31,13 +36,29 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          ref: ${{ inputs.resume-tag != '' && format('refs/tags/{0}', inputs.resume-tag) || '' }}
 
       - name: Compute release tag and update version files
         id: compute-tag
         env:
           PRERELEASE_NAME: ${{ github.event.inputs.prerelease-name }}
+          RESUME_TAG: ${{ inputs.resume-tag }}
         run: |  # shell
           set -e
+
+          if [ -n "$RESUME_TAG" ]; then
+            if [ -n "$PRERELEASE_NAME" ]; then
+              echo "resume-tag and prerelease-name cannot be used together" >&2
+              exit 1
+            fi
+            prerelease=false
+            if [[ "$RESUME_TAG" == *-* ]]; then prerelease=true; fi
+            echo "Resuming release of existing tag: $RESUME_TAG"
+            echo "release-tag=$RESUME_TAG" >> "$GITHUB_OUTPUT"
+            echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           csproj=src/PoSh.FluidTemplateEngine.csproj
           psd1=PoSh.FluidTemplateEngine.psd1
 
@@ -114,11 +135,57 @@ jobs:
         shell: pwsh
         env:
           NUGET_API_KEY: ${{ secrets.PSGALLERY_API_KEY }}
+          RELEASE_TAG: ${{ steps.compute-tag.outputs.release-tag }}
+          RESUME_TAG: ${{ inputs.resume-tag }}
         run: |  # powershell
           if (-not $env:NUGET_API_KEY) {
             throw 'PSGALLERY_API_KEY secret is not set'
           }
-          Publish-Module -Path './out/publish/PoSh.FluidTemplateEngine' -NuGetApiKey $env:NUGET_API_KEY -Verbose
+
+          $name = 'PoSh.FluidTemplateEngine'
+          $version = $env:RELEASE_TAG
+
+          # Returns $true or $false, or $null when the Gallery gives no clear answer
+          function Test-GalleryVersion {
+            $uri = "https://www.powershellgallery.com/api/v2/Packages(Id='$name',Version='$version')"
+            try {
+              $status = (Invoke-WebRequest -Uri $uri -SkipHttpErrorCheck -TimeoutSec 60).StatusCode
+            } catch {
+              return $null
+            }
+            switch ($status) { 200 { $true } 404 { $false } default { $null } }
+          }
+
+          if (Test-GalleryVersion) {
+            if (-not $env:RESUME_TAG) { throw "$name $version is already on the PowerShell Gallery" }
+            Write-Host "$name $version is already on the PowerShell Gallery, nothing to publish"
+            exit 0
+          }
+
+          # The Gallery intermittently rejects valid packages with 413 and accepts them minutes later
+          $delays = 30, 60, 120, 240
+          for ($attempt = 0; $attempt -le $delays.Count; $attempt++) {
+            try {
+              Publish-Module -Path "./out/publish/$name" -NuGetApiKey $env:NUGET_API_KEY -Verbose -ErrorAction Stop
+              Write-Host "Published $name $version"
+              exit 0
+            } catch {
+              $failure = $_
+            }
+            # An invalid API key will not recover
+            if ("$failure" -match '\b40[13]\s*\(') { throw $failure }
+
+            $message = "$failure" -replace '\s+', ' '
+            Write-Host "::warning::Upload $($attempt + 1) of $($delays.Count + 1) failed: $message"
+            if ($attempt -lt $delays.Count) { Start-Sleep -Seconds $delays[$attempt] }
+
+            # An upload can be accepted even though the client reported an error
+            if (Test-GalleryVersion) {
+              Write-Host "$name $version is on the PowerShell Gallery despite the reported error"
+              exit 0
+            }
+          }
+          throw $failure
 
       - name: Create release archive
         run: |  # shell

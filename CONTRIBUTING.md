@@ -45,6 +45,10 @@ The PowerShell module uses a **three‑digit version scheme** (`major.minor.patc
 This scheme keeps module versions aligned with the underlying engine while
 allowing independent hot‑fixes and improvements.
 
+If a release run fails after its tag was pushed, do not re-run it: start the **Release**
+workflow again with `resume-tag` set to that tag. It builds and publishes the tagged
+commit without creating a new version.
+
 ## Development Setup
 
 ### Prerequisites
