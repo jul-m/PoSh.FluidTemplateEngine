@@ -23,6 +23,7 @@ jobs:
       pull-requests: read
     outputs:
       version: ${{ steps.version.outputs.version }}
+      powershell-versions: ${{ steps.powershell.outputs.versions }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -67,6 +68,23 @@ jobs:
           .github/scripts/set-module-version.sh "$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
+      - name: List PowerShell versions to test
+        id: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |  # shell
+          set -euo pipefail
+
+          # First release (x.y.0) of each version, from the minimum in the module manifest to the newest stable one
+          minimum=$(sed -nE "s/.*PowerShellVersion = '([0-9]+\.[0-9]+).*/\1/p" PoSh.FluidTemplateEngine.psd1)
+          versions=$(gh api --paginate 'repos/PowerShell/PowerShell/releases?per_page=100' \
+            --jq '.[] | select(.prerelease or .draft | not) | .tag_name | select(test("^v[0-9]+\\.[0-9]+\\.0$")) | ltrimstr("v")' |
+            jq -Rsc --arg minimum "$minimum" '
+              def parts: split(".") | map(tonumber);
+              split("\n") | map(select(. != "" and (parts[:2] >= ($minimum | parts)))) | unique_by(parts)')
+          echo "PowerShell versions: $versions"
+          echo "versions=$versions" >> "$GITHUB_OUTPUT"
+
       - name: Setup .NET SDK
         uses: actions/setup-dotnet@v6
         with:
@@ -88,13 +106,14 @@ jobs:
           retention-days: 30
 
   test:
-    name: Test (${{ matrix.os }})
+    name: Test (${{ matrix.os }}, PowerShell ${{ matrix.powershell }})
     needs: build
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ ubuntu-latest, windows-latest, macos-latest ]
+        powershell: ${{ fromJSON(needs.build.outputs.powershell-versions) }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -105,21 +124,39 @@ jobs:
           name: PoSh.FluidTemplateEngine-module
           path: out/publish/PoSh.FluidTemplateEngine/
 
-      # Ubuntu covers the minimum version declared in the manifest, the other systems a recent one
-      - name: Install PowerShell 7.4.0
-        if: matrix.os == 'ubuntu-latest'
-        run: |  # shell
-          set -euo pipefail
-          mkdir "$RUNNER_TEMP/pwsh"
-          curl -fsSL https://github.com/PowerShell/PowerShell/releases/download/v7.4.0/powershell-7.4.0-linux-x64.tar.gz |
-            tar -xz -C "$RUNNER_TEMP/pwsh"
-          chmod +x "$RUNNER_TEMP/pwsh/pwsh"
-          echo "$RUNNER_TEMP/pwsh" >> "$GITHUB_PATH"
+      - name: Install PowerShell ${{ matrix.powershell }}
+        shell: pwsh
+        env:
+          PWSH_VERSION: ${{ matrix.powershell }}
+        run: |  # powershell
+          $platform, $extension = switch ($env:RUNNER_OS) {
+            'Linux'   { 'linux', 'tar.gz' }
+            'macOS'   { 'osx', 'tar.gz' }
+            'Windows' { 'win', 'zip' }
+          }
+          $file = "powershell-$env:PWSH_VERSION-$platform-$($env:RUNNER_ARCH.ToLower()).$extension"
+          $url = "https://github.com/PowerShell/PowerShell/releases/download/v$env:PWSH_VERSION/$file"
+          $archive = Join-Path $env:RUNNER_TEMP $file
+          $target = Join-Path $env:RUNNER_TEMP 'pwsh'
+          Invoke-WebRequest -Uri $url -OutFile $archive -MaximumRetryCount 3 -RetryIntervalSec 5
+
+          if ($IsWindows) {
+            Expand-Archive -Path $archive -DestinationPath $target
+          } else {
+            New-Item -ItemType Directory -Path $target | Out-Null
+            tar -xzf $archive -C $target
+            chmod +x "$target/pwsh"
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $target
 
       - name: Run full test suite
         shell: pwsh
-        run: |
-          Write-Host "PowerShell $($PSVersionTable.PSVersion)"
+        env:
+          PWSH_VERSION: ${{ matrix.powershell }}
+        run: |  # powershell
+          if ("$($PSVersionTable.PSVersion)" -ne $env:PWSH_VERSION) {
+            throw "Running on PowerShell $($PSVersionTable.PSVersion) instead of $env:PWSH_VERSION"
+          }
           # Tests execute against the same build that will be released
           ./run.ps1 -Mode Tests
 
