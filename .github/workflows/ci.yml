@@ -67,10 +67,10 @@ jobs:
           .github/scripts/set-module-version.sh "$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Setup .NET 8
+      - name: Setup .NET SDK
         uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '8.0.x'
+          global-json-file: global.json
 
       - name: Restore dependencies
         run: dotnet restore src/PoSh.FluidTemplateEngine.csproj
@@ -88,13 +88,19 @@ jobs:
           retention-days: 30
 
   test:
-    name: Test (${{ matrix.os }})
+    name: Test (${{ matrix.os }}${{ matrix.powershell && format(', PowerShell {0}', matrix.powershell) || '' }})
     needs: build
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, windows-latest, macos-latest ]
+        include:
+          - os: ubuntu-latest
+          - os: windows-latest
+          - os: macos-latest
+          # Minimum version declared in the module manifest
+          - os: ubuntu-latest
+            powershell: 7.4.0
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -105,9 +111,29 @@ jobs:
           name: PoSh.FluidTemplateEngine-module
           path: out/publish/PoSh.FluidTemplateEngine/
 
+      - name: Install PowerShell ${{ matrix.powershell }}
+        if: matrix.powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PWSH_VERSION: ${{ matrix.powershell }}
+        run: |  # shell
+          set -euo pipefail
+          archive="powershell-${PWSH_VERSION}-linux-x64.tar.gz"
+          gh release download "v$PWSH_VERSION" --repo PowerShell/PowerShell --pattern "$archive" --dir "$RUNNER_TEMP"
+          mkdir "$RUNNER_TEMP/pwsh"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/pwsh"
+          chmod +x "$RUNNER_TEMP/pwsh/pwsh"
+          echo "$RUNNER_TEMP/pwsh" >> "$GITHUB_PATH"
+
       - name: Run full test suite
         shell: pwsh
+        env:
+          EXPECTED_PWSH: ${{ matrix.powershell }}
         run: |
+          Write-Host "PowerShell $($PSVersionTable.PSVersion) on $([Runtime.InteropServices.RuntimeInformation]::FrameworkDescription)"
+          if ($env:EXPECTED_PWSH -and "$($PSVersionTable.PSVersion)" -ne $env:EXPECTED_PWSH) {
+            throw "Expected PowerShell $env:EXPECTED_PWSH"
+          }
           # Tests execute against the same build that will be released
           ./run.ps1 -Mode Tests
 

@@ -71,7 +71,8 @@ Do not edit the version in the project file or the manifest: the CI workflow set
 Runs on pull requests and on pushes to `main`:
 
 1. **Build**: packages the module on Ubuntu and uploads it as an artifact.
-2. **Test**: runs the Pester tests against that artifact on Ubuntu, Windows and macOS.
+2. **Test**: runs the Pester tests against that artifact on Ubuntu, Windows and macOS, and on
+   PowerShell 7.4.0, the minimum version declared in the module manifest.
 3. **Create pre-release**: only after merging a branch that delivers a new build (see
    [Branch Names](#branch-names)). Commits the new version to `main`, tags it, and creates a GitHub
    pre-release with the module ZIP and notes covering everything since the latest full release.
@@ -107,7 +108,7 @@ again: a version already on the Gallery is not uploaded twice.
 ### Prerequisites
 
 - [PowerShell 7.4+](https://github.com/PowerShell/PowerShell)
-- [.NET 8.0 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)
+- [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) or later (see `global.json`); the module itself targets .NET 8
 - [Pester 5](https://pester.dev/) (for running tests)
 
 ### Building
