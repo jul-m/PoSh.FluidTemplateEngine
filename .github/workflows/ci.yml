@@ -1,31 +1,105 @@
 name: CI
 
 on:
-  push:
-    branches: [ main ]
   pull_request:
     branches: [ main ]
+  # Merged pull requests. Unlike push, this event ignores the [skip ci] that version commits leave in squash messages.
+  pull_request_target:
+    branches: [ main ]
+    types: [ closed ]
+  # Started by this workflow for the pull requests it updates
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-jobs:
-  build:
-    name: Build & Test
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ ubuntu-latest, windows-latest, macos-latest ]
+# Merges are processed one at a time so that two of them never release the same version
+concurrency:
+  group: ${{ github.event_name == 'pull_request_target' && 'ci-merge' || format('ci-{0}', github.run_id) }}
+  queue: max
 
+env:
+  # Commit to build: the merge commit, or the one that triggered the run
+  COMMIT: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.merge_commit_sha || github.sha }}
+
+jobs:
+  version:
+    name: Version
+    if: github.event_name != 'pull_request_target' || github.event.pull_request.merged
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      # Empty when the branch does not deliver a new build
+      version: ${{ steps.version.outputs.version }}
+      # Head of the branch after the version commit
+      head: ${{ steps.version.outputs.head }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          ref: ${{ env.COMMIT }}
+          fetch-depth: 0
 
-      - name: Setup .NET 8
+      - name: Compute version
+        id: version
+        env:
+          BRANCH: ${{ github.head_ref || github.event.pull_request.head.ref || github.ref_name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          # The token is read-only for forks: their version is only set in the build
+          UPDATE_BRANCH: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+        run: |  # shell
+          set -euo pipefail
+
+          echo "head=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          if ! .github/scripts/delivers-build.sh "$BRANCH"; then
+            echo "Branch $BRANCH does not deliver a new build"
+            exit 0
+          fi
+
+          version=$(.github/scripts/next-version.sh)
+          echo "Version for $BRANCH: $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          [ "$UPDATE_BRANCH" = "true" ] || exit 0
+
+          # The branch may not contain these scripts yet
+          cp -R .github/scripts "$RUNNER_TEMP/scripts"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --quiet -B "$BRANCH" "origin/$BRANCH"
+
+          # A re-run finds the version commit of the first attempt; any other commit has its own run
+          if [ "$(git rev-parse HEAD)" != "$HEAD_SHA" ]; then
+            if [ "$(git log -1 --format=%ae)" != "$(git config user.email)" ] || ! git merge-base --is-ancestor "$HEAD_SHA" HEAD; then
+              echo "$BRANCH has newer commits, see their own run" >&2
+              exit 1
+            fi
+          fi
+
+          "$RUNNER_TEMP/scripts/update-branch.sh" "$BRANCH"
+          git push origin "HEAD:refs/heads/$BRANCH"
+          echo "head=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.COMMIT }}
+
+      - name: Set version
+        if: needs.version.outputs.version != ''
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: .github/scripts/set-module-version.sh "$VERSION"
+
+      - name: Setup .NET SDK
         uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '8.0.x'
+          global-json-file: global.json
 
       - name: Restore dependencies
         run: dotnet restore src/PoSh.FluidTemplateEngine.csproj
@@ -34,16 +108,159 @@ jobs:
         shell: pwsh
         run: ./run.ps1 -Mode Package -BuildConfig Release
 
-      - name: Run full test suite
-        shell: pwsh
-        run: |
-          # package module so tests execute against the same build that will be released
-          ./run.ps1 -Mode Tests
-
       - name: Upload module artifact
-        if: matrix.os == 'ubuntu-latest'
         uses: actions/upload-artifact@v7
         with:
           name: PoSh.FluidTemplateEngine-module
           path: out/publish/PoSh.FluidTemplateEngine/
+          if-no-files-found: error
           retention-days: 30
+
+  test:
+    name: Test (${{ matrix.os }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, windows-latest, macos-latest ]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.COMMIT }}
+
+      - name: Download module artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: PoSh.FluidTemplateEngine-module
+          path: out/publish/PoSh.FluidTemplateEngine/
+
+      # Tests execute against the same build that will be released
+      - name: Run full test suite on each PowerShell version
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./.github/scripts/Test-PowerShellVersions.ps1
+
+  # Single check to require before merging, whatever jobs run above
+  result:
+    name: CI result
+    needs: [ version, build, test ]
+    if: always() && github.event_name != 'pull_request_target'
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+    env:
+      SUCCESS: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}
+    steps:
+      # This job only reports on the commit that triggered the run, not on a version commit added since
+      - name: Report result on the head commit
+        if: needs.version.outputs.head != '' && (github.event_name == 'workflow_dispatch' || needs.version.outputs.head != github.event.pull_request.head.sha)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD: ${{ needs.version.outputs.head }}
+        run: |  # shell
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD" --silent \
+            -f context='CI result' \
+            -f state="$([ "$SUCCESS" = "true" ] && echo success || echo failure)" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+      - name: Check jobs
+        run: |  # shell
+          echo "All jobs succeeded: $SUCCESS"
+          [ "$SUCCESS" = "true" ]
+
+  prerelease:
+    name: Create pre-release
+    needs: [ version, build, test ]
+    if: github.event_name == 'pull_request_target' && needs.version.outputs.version != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Download module artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: PoSh.FluidTemplateEngine-module
+          path: module/
+
+      - name: Create GitHub pre-release
+        run: |  # shell
+          set -euo pipefail
+
+          archive="$RUNNER_TEMP/PoSh.FluidTemplateEngine-${VERSION}.zip"
+          (cd module && zip -r "$archive" .)
+
+          tagged=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$VERSION" --jq '.[] | select(.ref == "refs/tags/" + env.VERSION) | .object.sha')
+          if [ -n "$tagged" ] && [ "$tagged" != "$COMMIT" ]; then
+            echo "Tag $VERSION belongs to another commit: re-run all jobs to compute a new version" >&2
+            exit 1
+          fi
+          if gh release view "$VERSION" > /dev/null 2>&1; then
+            gh release upload "$VERSION" "$archive" --clobber
+            exit 0
+          fi
+
+          # Notes cover everything since the latest full release, including unpublished pre-releases
+          notes=(--generate-notes)
+          if latest=$(gh release view --json tagName --jq .tagName 2> /dev/null); then
+            notes+=(--notes-start-tag "$latest")
+          fi
+          gh release create "$VERSION" "$archive" --target "$COMMIT" --prerelease --title "$VERSION" "${notes[@]}"
+
+      # A release created with GITHUB_TOKEN triggers no workflow, unlike an explicit dispatch
+      - name: Request release approval
+        run: gh workflow run release.yml --ref "$VERSION"
+
+  update-pull-requests:
+    name: Update open pull requests
+    needs: [ version, build, test, prerelease ]
+    # After a merge that delivers a new build, the next version is only known once the pre-release exists
+    if: >-
+      !cancelled() && github.event_name == 'pull_request_target' && needs.test.result == 'success'
+      && (needs.version.outputs.version == '' || needs.prerelease.result == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+      actions: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Merge main, set the next version and start CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |  # shell
+          set -euo pipefail
+
+          cp -R .github/scripts "$RUNNER_TEMP/scripts"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          branches=$(gh pr list --base main --state open --limit 200 --json headRefName,isCrossRepository \
+            --jq '.[] | select(.isCrossRepository | not) | .headRefName')
+          for branch in $branches; do
+            echo "::group::$branch"
+            git checkout --quiet -B "$branch" "origin/$branch"
+            # One branch that cannot be updated must not block the others
+            if ! "$RUNNER_TEMP/scripts/update-branch.sh" "$branch"; then
+              echo "::warning::$branch conflicts with main and must be updated manually"
+            elif [ "$(git rev-parse HEAD)" = "$(git rev-parse "origin/$branch")" ]; then
+              echo "Already up to date"
+            elif git push origin "HEAD:refs/heads/$branch"; then
+              gh workflow run ci.yml --ref "$branch"
+            else
+              echo "::warning::$branch could not be pushed and must be updated manually"
+            fi
+            echo "::endgroup::"
+          done

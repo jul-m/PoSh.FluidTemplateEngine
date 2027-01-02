@@ -70,8 +70,7 @@ The module uses a **fingerprint-based caching** engine:
 | Package | Role |
 |---------|------|
 | [Fluid.Core](https://github.com/sebastienros/fluid) | Liquid template engine |
-| PowerShellStandard.Library | PowerShell Standard API |
-| System.Management.Automation | PowerShell runtime API |
+| PowerShellStandard.Library | PowerShell API (compile-time only) |
 | Microsoft.Extensions.FileProviders.Physical | File system provider for includes |
 
 > See [`src/PoSh.FluidTemplateEngine.csproj`](../src/PoSh.FluidTemplateEngine.csproj) for the exact versions currently pinned.

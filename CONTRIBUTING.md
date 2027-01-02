@@ -24,11 +24,26 @@ Include as much detail as possible:
 
 ### Submitting Pull Requests
 
-1. **Fork** the repository and create a branch from `main`.
+1. **Fork** the repository and create a branch from `main`, named as described in [Branch Names](#branch-names).
 2. **Build** and **test** your changes locally (see below).
 3. **Follow** the coding conventions described in this document.
 4. **Write or update tests** for any changed functionality.
 5. **Submit** a pull request with a clear description of the changes.
+
+### Branch Names
+
+The name of the source branch decides whether merging the pull request delivers a new build of the module:
+
+| Branch | Use for | New build on merge |
+|--------|---------|--------------------|
+| `fix/*` | Bug fixes and any other change to the shipped module that adds no feature | Yes |
+| `feat/*` | New features | Yes |
+| `dependabot/nuget/*` | .NET dependency updates (created by Dependabot) | Yes |
+| `docs/*` | Documentation that is not part of the module | No |
+| Any other name (`ci/*`, `test/*`, `chore/*`...) | Workflows, tests, repository maintenance | No |
+
+Cmdlet help (`Get-Help`) is generated from the XML comments in `src/` and ships with the module: use
+`fix/*` or `feat/*` to change it.
 
 ## Versioning
 
@@ -37,20 +52,90 @@ The PowerShell module uses a **three‑digit version scheme** (`major.minor.patc
 - The **major** and **minor** digits are derived from the version of `Fluid.Core` that
   the module is built against. For example, if the project references `Fluid.Core
   2.31.x`, the module version will start with `2.31`.
-- The **patch** digit is incremented for each release of *this* repository that
-  does not change the `Fluid.Core` dependency. It resets to `0` whenever the
-  `Fluid.Core` version is bumped, reflecting that a new upstream API surface may
-  require a new baseline.
+- The **patch** digit is incremented for each new build of *this* repository. It
+  resets to `0` whenever the major or minor version of `Fluid.Core` changes,
+  reflecting that a new upstream API surface may require a new baseline.
+
+Not every build is published to the PowerShell Gallery, so published versions can skip
+patch numbers.
 
 This scheme keeps module versions aligned with the underlying engine while
 allowing independent hot‑fixes and improvements.
+
+Do not edit the version in the project file or the manifest: the CI workflow sets it in the pull request.
+
+## Build and Release Process
+
+### CI (`ci.yml`)
+
+The workflow never writes to `main`: every change, including the version, goes through a pull request.
+
+On each pull request:
+
+1. **Version**: on branches that deliver a new build (see [Branch Names](#branch-names)), commits the next
+   version to the pull request branch. Pull the branch before adding commits. Merges `main` at the same
+   time if the branch is behind.
+2. **Build**: packages the module on Ubuntu and uploads it as an artifact.
+3. **Test**: runs the Pester tests against that artifact on Ubuntu, Windows and macOS. Each job
+   tests the first release (`7.x.0`) of every PowerShell version, from the minimum declared in the module
+   manifest to the newest stable one. The list is computed on each run by
+   `.github/scripts/Test-PowerShellVersions.ps1`, which also works locally.
+4. **CI result**: succeeds only if all previous jobs did. This is the only check to require before merging.
+
+After each merge, the workflow builds and tests the merge commit, then:
+
+1. **Create pre-release**, only if the branch delivers a new build: creates a GitHub pre-release and its tag on the merge commit, with the module
+   ZIP and notes covering everything since the latest full release. Then starts the Release workflow for
+   that tag.
+2. **Update open pull requests**: merges `main` into every other open pull request, sets the next version of
+   those that deliver a new build, and runs their CI again. A branch that conflicts with `main`, or that
+   GitHub refuses to update because it changes workflow files, is skipped with a warning: merge `main` into it
+   manually.
+
+Pull requests from forks cannot be updated by the workflow: merge `main` into them manually. Their version is
+set in the build only, and the next pull request updates it in the repository.
+
+#### Branch protection
+
+The ruleset of `main` must use these settings:
+
+- **Require a pull request before merging**, without any bypass for GitHub Actions.
+- **Require status checks to pass**, with `CI result` as the only required check. Jobs can then be added,
+  renamed or removed without changing the ruleset.
+- **Require branches to be up to date before merging**, so that two pull requests cannot be merged with the
+  same version.
+
+### Release (`release.yml`)
+
+Publishes a pre-release to the PowerShell Gallery. It starts automatically for each new pre-release and
+waits for a maintainer to approve the deployment to the `release` environment:
+
+- **Approve** to publish it as a full release.
+- **Reject** to keep it as a GitHub pre-release only. It can still be published later.
+
+To publish with a suffix such as `beta`, or to publish a tag later, start it manually from
+**Actions > Release > Run workflow**:
+
+1. Select the **tag** to publish under *Use workflow from*. Branches are rejected.
+2. Leave `prerelease-name` empty for a full release, or set the suffix.
+3. Approve the deployment.
+
+The workflow publishes the ZIP attached to the GitHub release, without rebuilding it:
+
+| `prerelease-name` | PowerShell Gallery version | GitHub release |
+|-------------------|----------------------------|----------------|
+| Empty | `3.0.2` | Becomes the latest release |
+| `beta` | `3.0.2-beta` | Stays a pre-release |
+
+The same tag can be published as `beta` first, then as a full release. A failed run can be started
+again: a version already on the Gallery is not uploaded twice.
 
 ## Development Setup
 
 ### Prerequisites
 
 - [PowerShell 7.4+](https://github.com/PowerShell/PowerShell)
-- [.NET 8.0 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)
+- [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) or later (see `global.json`); the module itself targets .NET 8
 - [Pester 5](https://pester.dev/) (for running tests)
 
 ### Building
