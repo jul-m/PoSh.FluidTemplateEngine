@@ -9,18 +9,63 @@ on:
 permissions:
   contents: read
 
+# Runs on main go one at a time so that two merges never compute the same version
+concurrency:
+  group: ${{ github.event_name == 'push' && 'ci-main' || format('ci-{0}', github.run_id) }}
+  queue: max
+
 jobs:
   build:
-    name: Build & Test
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ ubuntu-latest, windows-latest, macos-latest ]
-
+    name: Build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Compute pre-release version
+        id: version
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |  # shell
+          set -euo pipefail
+
+          branch=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq \
+            'map(select(.merged_at != null and .merge_commit_sha == env.GITHUB_SHA))[0].head.ref // ""')
+          case "$branch" in
+            fix/*|feat/*|dependabot/nuget/*) ;;
+            *)
+              echo "No pre-release for source branch: ${branch:-none (direct push)}"
+              exit 0
+              ;;
+          esac
+
+          # major.minor follow the Fluid.Core package reference; patch counts existing stable tags from 0
+          base=$(sed -nE 's/.*Include="Fluid\.Core" Version="([0-9]+\.[0-9]+).*/\1/p' src/PoSh.FluidTemplateEngine.csproj)
+          if [ -z "$base" ]; then
+            echo "Could not determine Fluid.Core version from csproj" >&2
+            exit 1
+          fi
+          patch=0
+          version=
+          while read -r t; do
+            [[ "$t" =~ ^${base//./\\.}\.([0-9]+)$ ]] || continue
+            if (( BASH_REMATCH[1] >= patch )); then patch=$((BASH_REMATCH[1] + 1)); fi
+            # A re-run keeps the version already tagged for this commit
+            if [ "$(git rev-parse "$t^")" = "$GITHUB_SHA" ]; then version=$t; fi
+          done < <(git tag --list "${base}.*")
+          version=${version:-${base}.${patch}}
+
+          echo "Version for $branch: $version"
+          .github/scripts/set-module-version.sh "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Setup .NET 8
         uses: actions/setup-dotnet@v6
@@ -34,16 +79,110 @@ jobs:
         shell: pwsh
         run: ./run.ps1 -Mode Package -BuildConfig Release
 
-      - name: Run full test suite
-        shell: pwsh
-        run: |
-          # package module so tests execute against the same build that will be released
-          ./run.ps1 -Mode Tests
-
       - name: Upload module artifact
-        if: matrix.os == 'ubuntu-latest'
         uses: actions/upload-artifact@v7
         with:
           name: PoSh.FluidTemplateEngine-module
           path: out/publish/PoSh.FluidTemplateEngine/
+          if-no-files-found: error
           retention-days: 30
+
+  test:
+    name: Test (${{ matrix.os }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, windows-latest, macos-latest ]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download module artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: PoSh.FluidTemplateEngine-module
+          path: out/publish/PoSh.FluidTemplateEngine/
+
+      - name: Run full test suite
+        shell: pwsh
+        run: |
+          # Tests execute against the same build that will be released
+          ./run.ps1 -Mode Tests
+
+  prerelease:
+    name: Create pre-release
+    needs: [ build, test ]
+    if: needs.build.outputs.version != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Commit and tag version
+        run: |  # shell
+          set -euo pipefail
+
+          if git rev-parse -q --verify "refs/tags/$VERSION" > /dev/null; then
+            if [ "$(git rev-parse "$VERSION^")" != "$GITHUB_SHA" ]; then
+              echo "Tag $VERSION belongs to another commit: re-run all jobs to compute a new version" >&2
+              exit 1
+            fi
+            echo "Tag $VERSION already exists for this commit"
+            exit 0
+          fi
+
+          message="chore(release): set version to ${VERSION} [skip ci]"
+          files=(src/PoSh.FluidTemplateEngine.csproj PoSh.FluidTemplateEngine.psd1)
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          .github/scripts/set-module-version.sh "$VERSION"
+          git add "${files[@]}"
+          git commit --allow-empty -m "$message"
+          git tag "$VERSION"
+          git push origin "refs/tags/$VERSION"
+
+          # main may have moved since this run started: the tag stays on the tested commit
+          git fetch origin main
+          if [ "$(git rev-parse FETCH_HEAD)" != "$GITHUB_SHA" ]; then
+            git checkout --detach FETCH_HEAD
+            .github/scripts/set-module-version.sh "$VERSION"
+            git add "${files[@]}"
+            git diff --cached --quiet || git commit -m "$message"
+          fi
+          git push origin HEAD:refs/heads/main
+
+      - name: Download module artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: PoSh.FluidTemplateEngine-module
+          path: out/publish/PoSh.FluidTemplateEngine/
+
+      - name: Create GitHub pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |  # shell
+          set -euo pipefail
+
+          archive="$RUNNER_TEMP/PoSh.FluidTemplateEngine-${VERSION}.zip"
+          (cd out/publish/PoSh.FluidTemplateEngine && zip -r "$archive" .)
+
+          if gh release view "$VERSION" > /dev/null 2>&1; then
+            gh release upload "$VERSION" "$archive" --clobber
+            exit 0
+          fi
+
+          # Notes cover everything since the latest full release, including unpublished pre-releases
+          notes=(--generate-notes)
+          if latest=$(gh release view --json tagName --jq .tagName 2> /dev/null); then
+            notes+=(--notes-start-tag "$latest")
+          fi
+          gh release create "$VERSION" "$archive" --verify-tag --prerelease --title "$VERSION" "${notes[@]}"

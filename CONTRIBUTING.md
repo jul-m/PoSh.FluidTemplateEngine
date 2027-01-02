@@ -24,11 +24,26 @@ Include as much detail as possible:
 
 ### Submitting Pull Requests
 
-1. **Fork** the repository and create a branch from `main`.
+1. **Fork** the repository and create a branch from `main`, named as described in [Branch Names](#branch-names).
 2. **Build** and **test** your changes locally (see below).
 3. **Follow** the coding conventions described in this document.
 4. **Write or update tests** for any changed functionality.
 5. **Submit** a pull request with a clear description of the changes.
+
+### Branch Names
+
+The name of the source branch decides whether merging the pull request delivers a new build of the module:
+
+| Branch | Use for | New build on merge |
+|--------|---------|--------------------|
+| `fix/*` | Bug fixes and any other change to the shipped module that adds no feature | Yes |
+| `feat/*` | New features | Yes |
+| `dependabot/nuget/*` | .NET dependency updates (created by Dependabot) | Yes |
+| `docs/*` | Documentation that is not part of the module | No |
+| Any other name (`ci/*`, `test/*`, `chore/*`...) | Workflows, tests, repository maintenance | No |
+
+Cmdlet help (`Get-Help`) is generated from the XML comments in `src/` and ships with the module: use
+`fix/*` or `feat/*` to change it.
 
 ## Versioning
 
@@ -37,17 +52,47 @@ The PowerShell module uses a **three‑digit version scheme** (`major.minor.patc
 - The **major** and **minor** digits are derived from the version of `Fluid.Core` that
   the module is built against. For example, if the project references `Fluid.Core
   2.31.x`, the module version will start with `2.31`.
-- The **patch** digit is incremented for each release of *this* repository that
-  does not change the `Fluid.Core` dependency. It resets to `0` whenever the
-  `Fluid.Core` version is bumped, reflecting that a new upstream API surface may
-  require a new baseline.
+- The **patch** digit is incremented for each new build of *this* repository. It
+  resets to `0` whenever the major or minor version of `Fluid.Core` changes,
+  reflecting that a new upstream API surface may require a new baseline.
+
+Not every build is published to the PowerShell Gallery, so published versions can skip
+patch numbers.
 
 This scheme keeps module versions aligned with the underlying engine while
 allowing independent hot‑fixes and improvements.
 
-If a release run fails after its tag was pushed, do not re-run it: start the **Release**
-workflow again with `resume-tag` set to that tag. It builds and publishes the tagged
-commit without creating a new version.
+Do not edit the version in the project file or the manifest: the CI workflow sets it.
+
+## Build and Release Process
+
+### CI (`ci.yml`)
+
+Runs on pull requests and on pushes to `main`:
+
+1. **Build**: packages the module on Ubuntu and uploads it as an artifact.
+2. **Test**: runs the Pester tests against that artifact on Ubuntu, Windows and macOS.
+3. **Create pre-release**: only after merging a branch that delivers a new build (see
+   [Branch Names](#branch-names)). Commits the new version to `main`, tags it, and creates a GitHub
+   pre-release with the module ZIP and notes covering everything since the latest full release.
+
+### Release (`release.yml`)
+
+Maintainers publish a pre-release to the PowerShell Gallery from **Actions > Release > Run workflow**:
+
+1. Select the **tag** to publish under *Use workflow from*. Branches are rejected.
+2. Leave `prerelease-name` empty for a full release, or set a suffix such as `beta`.
+3. Approve the deployment to the `release` environment.
+
+The workflow publishes the ZIP attached to the GitHub release, without rebuilding it:
+
+| `prerelease-name` | PowerShell Gallery version | GitHub release |
+|-------------------|----------------------------|----------------|
+| Empty | `3.0.2` | Becomes the latest release |
+| `beta` | `3.0.2-beta` | Stays a pre-release |
+
+The same tag can be published as `beta` first, then as a full release. A failed run can be started
+again: a version already on the Gallery is not uploaded twice.
 
 ## Development Setup
 

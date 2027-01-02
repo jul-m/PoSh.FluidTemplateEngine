@@ -1,22 +1,15 @@
 name: Release
 
 run-name: >-
-  ${{ inputs.resume-tag != '' && format('Resume {0}', inputs.resume-tag)
-  || inputs.prerelease-name != '' && format('Prerelease {0}', inputs.prerelease-name) || 'Release' }}
-  #${{ github.run_number }}${{ inputs.publish-psgallery && ' and publish PSGallery' || '' }}
+  Release ${{ github.ref_name }}${{ inputs.prerelease-name != '' && format('-{0}', inputs.prerelease-name) || '' }}
+  #${{ github.run_number }}
 
+# Run from a tag: publishes the ZIP of its GitHub release, built and tested by the CI workflow
 on:
   workflow_dispatch:
     inputs:
       prerelease-name:
-        description: 'Optional suffix for prerelease (e.g. "beta"). Leave empty for a full release.'
-        required: false
-        default: ''
-      publish-psgallery:
-        description: 'Publish the resulting module to PowerShell Gallery?'
-        type: boolean
-      resume-tag:
-        description: 'Existing tag to finish releasing after a failed run (e.g. "3.0.1"). No new version is created.'
+        description: 'Optional PSGallery prerelease suffix (e.g. "beta"). Leave empty for a full release.'
         required: false
         default: ''
 
@@ -24,126 +17,60 @@ permissions:
   contents: write
 
 jobs:
-  build-release:
-    name: Build & Release Module
+  release:
+    name: Release Module
     runs-on: ubuntu-latest
     environment: release
-    outputs:
-      release-tag: ${{ steps.compute-tag.outputs.release-tag }}
-      prerelease: ${{ steps.compute-tag.outputs.prerelease }}
+    env:
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+      PRERELEASE_NAME: ${{ inputs.prerelease-name }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          ref: ${{ inputs.resume-tag != '' && format('refs/tags/{0}', inputs.resume-tag) || '' }}
-
-      - name: Compute release tag and update version files
-        id: compute-tag
-        env:
-          PRERELEASE_NAME: ${{ github.event.inputs.prerelease-name }}
-          RESUME_TAG: ${{ inputs.resume-tag }}
+      - name: Check inputs
         run: |  # shell
-          set -e
-
-          if [ -n "$RESUME_TAG" ]; then
-            if [ -n "$PRERELEASE_NAME" ]; then
-              echo "resume-tag and prerelease-name cannot be used together" >&2
-              exit 1
-            fi
-            prerelease=false
-            if [[ "$RESUME_TAG" == *-* ]]; then prerelease=true; fi
-            echo "Resuming release of existing tag: $RESUME_TAG"
-            echo "release-tag=$RESUME_TAG" >> "$GITHUB_OUTPUT"
-            echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          csproj=src/PoSh.FluidTemplateEngine.csproj
-          psd1=PoSh.FluidTemplateEngine.psd1
-
-          # major.minor follow the Fluid.Core package reference; patch counts existing stable tags from 0
-          base=$(grep -oP '<PackageReference Include="Fluid\.Core" Version="\K[0-9]+\.[0-9]+' "$csproj")
-          if [ -z "$base" ]; then
-            echo "Could not determine Fluid.Core version from csproj" >&2
+          if [ "$GITHUB_REF_TYPE" != "tag" ] || [[ ! "$TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Select a version tag to release (current ref: $GITHUB_REF)" >&2
             exit 1
           fi
-          patch=0
-          while read -r t; do
-            if [[ "$t" =~ ^${base//./\\.}\.([0-9]+)$ ]] && (( BASH_REMATCH[1] >= patch )); then
-              patch=$((BASH_REMATCH[1] + 1))
-            fi
-          done < <(git tag --list "${base}.*")
-          version="${base}.${patch}"
-
-          if [ -n "$PRERELEASE_NAME" ]; then
-            tag="${version}-${PRERELEASE_NAME}"
-            prerelease=true
-          else
-            tag="$version"
-            prerelease=false
-            # full releases only from main branch
-            if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
-              echo "Full release can only be run on the main branch (current ref: $GITHUB_REF)" >&2
-              exit 1
-            fi
+          if [ -n "$PRERELEASE_NAME" ] && [[ ! "$PRERELEASE_NAME" =~ ^[A-Za-z][0-9A-Za-z]*$ ]]; then
+            echo "prerelease-name must start with a letter and contain only letters and digits" >&2
+            exit 1
           fi
-          echo "Computed release tag: $tag"
-          echo "release-tag=$tag" >> $GITHUB_OUTPUT
-          echo "prerelease=$prerelease" >> $GITHUB_OUTPUT
 
-          # sync version in csproj and module manifest, then commit before tagging
-          sed -i -E "s|<Version>[^<]+</Version>|<Version>${version}</Version>|" "$csproj"
-          sed -i -E "s|(ModuleVersion = )'[^']*'|\1'${version}'|; s|(Prerelease = )'[^']*'|\1'${PRERELEASE_NAME}'|" "$psd1"
+      - name: Download release archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "$TAG" --pattern "PoSh.FluidTemplateEngine-${TAG}.zip" --output module.zip
 
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if ! git diff --quiet -- "$csproj" "$psd1"; then
-            git add "$csproj" "$psd1"
-            git commit -m "chore(release): set version to ${tag} [skip ci]"
-            git push origin "HEAD:${GITHUB_REF_NAME}"
-          fi
-          git tag "$tag"
-          git push origin "$tag"
-
-      - name: Setup .NET 8
-        uses: actions/setup-dotnet@v6
-        with:
-          dotnet-version: '8.0.x'
-
-      - name: Restore dependencies
-        run: dotnet restore src/PoSh.FluidTemplateEngine.csproj
-
-      - name: Build & Package
+      - name: Prepare module
         shell: pwsh
-        run: ./run.ps1 -Mode Package -BuildConfig Release
+        run: |  # powershell
+          $path = './module/PoSh.FluidTemplateEngine'
+          $manifest = "$path/PoSh.FluidTemplateEngine.psd1"
+          Expand-Archive -Path ./module.zip -DestinationPath $path
 
-      - name: Run full test suite
-        shell: pwsh
-        run: |
-          # execute the Pester tests against the freshly built package
-          ./run.ps1 -Mode Tests
+          if ($env:PRERELEASE_NAME) {
+            $content = (Get-Content $manifest -Raw) -replace "(Prerelease = )'[^']*'", "`$1'$env:PRERELEASE_NAME'"
+            Set-Content -Path $manifest -Value $content -NoNewline
+          }
 
-      - name: Upload build artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: module-package
-          path: out/publish/PoSh.FluidTemplateEngine/
+          $data = Import-PowerShellDataFile $manifest
+          $prerelease = $data.PrivateData.PSData.Prerelease
+          if ($data.ModuleVersion -ne $env:TAG -or $prerelease -ne $env:PRERELEASE_NAME) {
+            throw "Unexpected manifest version: '$($data.ModuleVersion)', prerelease: '$prerelease'"
+          }
 
       - name: Publish to PSGallery
-        if: ${{ github.event.inputs.publish-psgallery == 'true' }}
         shell: pwsh
         env:
           NUGET_API_KEY: ${{ secrets.PSGALLERY_API_KEY }}
-          RELEASE_TAG: ${{ steps.compute-tag.outputs.release-tag }}
-          RESUME_TAG: ${{ inputs.resume-tag }}
         run: |  # powershell
           if (-not $env:NUGET_API_KEY) {
             throw 'PSGALLERY_API_KEY secret is not set'
           }
 
           $name = 'PoSh.FluidTemplateEngine'
-          $version = $env:RELEASE_TAG
+          $version = $env:PRERELEASE_NAME ? "$env:TAG-$env:PRERELEASE_NAME" : $env:TAG
 
           # Returns $true or $false, or $null when the Gallery gives no clear answer
           function Test-GalleryVersion {
@@ -156,9 +83,9 @@ jobs:
             switch ($status) { 200 { $true } 404 { $false } default { $null } }
           }
 
+          # Lets a failed run be started again after a successful upload
           if (Test-GalleryVersion) {
-            if (-not $env:RESUME_TAG) { throw "$name $version is already on the PowerShell Gallery" }
-            Write-Host "$name $version is already on the PowerShell Gallery, nothing to publish"
+            Write-Host "::notice::$name $version is already on the PowerShell Gallery, nothing to publish"
             exit 0
           }
 
@@ -166,7 +93,7 @@ jobs:
           $delays = 30, 60, 120, 240
           for ($attempt = 0; $attempt -le $delays.Count; $attempt++) {
             try {
-              Publish-Module -Path "./out/publish/$name" -NuGetApiKey $env:NUGET_API_KEY -Verbose -ErrorAction Stop
+              Publish-Module -Path "./module/$name" -NuGetApiKey $env:NUGET_API_KEY -Verbose -ErrorAction Stop
               Write-Host "Published $name $version"
               exit 0
             } catch {
@@ -187,16 +114,8 @@ jobs:
           }
           throw $failure
 
-      - name: Create release archive
-        run: |  # shell
-          cd out/publish/PoSh.FluidTemplateEngine
-          zip -r ../../../PoSh.FluidTemplateEngine-${{ steps.compute-tag.outputs.release-tag }}.zip .
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ steps.compute-tag.outputs.release-tag }}
-          generate_release_notes: true
-          files: ${{ github.workspace }}/PoSh.FluidTemplateEngine-${{ steps.compute-tag.outputs.release-tag }}.zip
-          draft: false
-          prerelease: ${{ steps.compute-tag.outputs.prerelease }}
+      - name: Mark GitHub release as latest
+        if: inputs.prerelease-name == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$TAG" --prerelease=false --latest
