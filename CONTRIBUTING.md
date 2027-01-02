@@ -62,22 +62,48 @@ patch numbers.
 This scheme keeps module versions aligned with the underlying engine while
 allowing independent hot‑fixes and improvements.
 
-Do not edit the version in the project file or the manifest: the CI workflow sets it.
+Do not edit the version in the project file or the manifest: the CI workflow sets it in the pull request.
 
 ## Build and Release Process
 
 ### CI (`ci.yml`)
 
-Runs on pull requests and on pushes to `main`:
+The workflow never writes to `main`: every change, including the version, goes through a pull request.
 
-1. **Build**: packages the module on Ubuntu and uploads it as an artifact.
-2. **Test**: runs the Pester tests against that artifact on Ubuntu, Windows and macOS, with the
-   first release (`7.x.0`) of each PowerShell version from the minimum declared in the module manifest to
-   the newest stable one. The list is computed on each run.
-3. **Create pre-release**: only after merging a branch that delivers a new build (see
-   [Branch Names](#branch-names)). Commits the new version to `main`, tags it, and creates a GitHub
-   pre-release with the module ZIP and notes covering everything since the latest full release.
-   Then starts the Release workflow for that tag.
+On each pull request:
+
+1. **Version**: on branches that deliver a new build (see [Branch Names](#branch-names)), commits the next
+   version to the pull request branch. Pull the branch before adding commits. Merges `main` at the same
+   time if the branch is behind.
+2. **Build**: packages the module on Ubuntu and uploads it as an artifact.
+3. **Test**: runs the Pester tests against that artifact on Ubuntu, Windows and macOS. Each job
+   tests the first release (`7.x.0`) of every PowerShell version, from the minimum declared in the module
+   manifest to the newest stable one. The list is computed on each run by
+   `.github/scripts/Test-PowerShellVersions.ps1`, which also works locally.
+4. **CI result**: succeeds only if all previous jobs did. This is the only check to require before merging.
+
+After each merge, the workflow builds and tests the merge commit, then:
+
+1. **Create pre-release**, only if the branch delivers a new build: creates a GitHub pre-release and its tag on the merge commit, with the module
+   ZIP and notes covering everything since the latest full release. Then starts the Release workflow for
+   that tag.
+2. **Update open pull requests**: merges `main` into every other open pull request, sets the next version of
+   those that deliver a new build, and runs their CI again. A branch that conflicts with `main`, or that
+   GitHub refuses to update because it changes workflow files, is skipped with a warning: merge `main` into it
+   manually.
+
+Pull requests from forks cannot be updated by the workflow: merge `main` into them manually. Their version is
+set in the build only, and the next pull request updates it in the repository.
+
+#### Branch protection
+
+The ruleset of `main` must use these settings:
+
+- **Require a pull request before merging**, without any bypass for GitHub Actions.
+- **Require status checks to pass**, with `CI result` as the only required check. Jobs can then be added,
+  renamed or removed without changing the ruleset.
+- **Require branches to be up to date before merging**, so that two pull requests cannot be merged with the
+  same version.
 
 ### Release (`release.yml`)
 

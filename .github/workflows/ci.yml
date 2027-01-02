@@ -1,89 +1,100 @@
 name: CI
 
 on:
-  push:
-    branches: [ main ]
   pull_request:
     branches: [ main ]
+  # Merged pull requests. Unlike push, this event ignores the [skip ci] that version commits leave in squash messages.
+  pull_request_target:
+    branches: [ main ]
+    types: [ closed ]
+  # Started by this workflow for the pull requests it updates
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-# Runs on main go one at a time so that two merges never compute the same version
+# Merges are processed one at a time so that two of them never release the same version
 concurrency:
-  group: ${{ github.event_name == 'push' && 'ci-main' || format('ci-{0}', github.run_id) }}
+  group: ${{ github.event_name == 'pull_request_target' && 'ci-merge' || format('ci-{0}', github.run_id) }}
   queue: max
 
+env:
+  # Commit to build: the merge commit, or the one that triggered the run
+  COMMIT: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.merge_commit_sha || github.sha }}
+
 jobs:
-  build:
-    name: Build
+  version:
+    name: Version
+    if: github.event_name != 'pull_request_target' || github.event.pull_request.merged
     runs-on: ubuntu-latest
     permissions:
-      contents: read
-      pull-requests: read
+      contents: write
     outputs:
+      # Empty when the branch does not deliver a new build
       version: ${{ steps.version.outputs.version }}
-      powershell-versions: ${{ steps.powershell.outputs.versions }}
+      # Head of the branch after the version commit
+      head: ${{ steps.version.outputs.head }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
+          ref: ${{ env.COMMIT }}
           fetch-depth: 0
 
-      - name: Compute pre-release version
+      - name: Compute version
         id: version
-        if: github.event_name == 'push'
         env:
-          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.head_ref || github.event.pull_request.head.ref || github.ref_name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          # The token is read-only for forks: their version is only set in the build
+          UPDATE_BRANCH: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
         run: |  # shell
           set -euo pipefail
 
-          branch=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq \
-            'map(select(.merged_at != null and .merge_commit_sha == env.GITHUB_SHA))[0].head.ref // ""')
-          case "$branch" in
-            fix/*|feat/*|dependabot/nuget/*) ;;
-            *)
-              echo "No pre-release for source branch: ${branch:-none (direct push)}"
-              exit 0
-              ;;
-          esac
-
-          # major.minor follow the Fluid.Core package reference; patch counts existing stable tags from 0
-          base=$(sed -nE 's/.*Include="Fluid\.Core" Version="([0-9]+\.[0-9]+).*/\1/p' src/PoSh.FluidTemplateEngine.csproj)
-          if [ -z "$base" ]; then
-            echo "Could not determine Fluid.Core version from csproj" >&2
-            exit 1
+          echo "head=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          if ! .github/scripts/delivers-build.sh "$BRANCH"; then
+            echo "Branch $BRANCH does not deliver a new build"
+            exit 0
           fi
-          patch=0
-          version=
-          while read -r t; do
-            [[ "$t" =~ ^${base//./\\.}\.([0-9]+)$ ]] || continue
-            if (( BASH_REMATCH[1] >= patch )); then patch=$((BASH_REMATCH[1] + 1)); fi
-            # A re-run keeps the version already tagged for this commit
-            if [ "$(git rev-parse "$t^")" = "$GITHUB_SHA" ]; then version=$t; fi
-          done < <(git tag --list "${base}.*")
-          version=${version:-${base}.${patch}}
 
-          echo "Version for $branch: $version"
-          .github/scripts/set-module-version.sh "$version"
+          version=$(.github/scripts/next-version.sh)
+          echo "Version for $BRANCH: $version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          [ "$UPDATE_BRANCH" = "true" ] || exit 0
 
-      - name: List PowerShell versions to test
-        id: powershell
+          # The branch may not contain these scripts yet
+          cp -R .github/scripts "$RUNNER_TEMP/scripts"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --quiet -B "$BRANCH" "origin/$BRANCH"
+
+          # A re-run finds the version commit of the first attempt; any other commit has its own run
+          if [ "$(git rev-parse HEAD)" != "$HEAD_SHA" ]; then
+            if [ "$(git log -1 --format=%ae)" != "$(git config user.email)" ] || ! git merge-base --is-ancestor "$HEAD_SHA" HEAD; then
+              echo "$BRANCH has newer commits, see their own run" >&2
+              exit 1
+            fi
+          fi
+
+          "$RUNNER_TEMP/scripts/update-branch.sh" "$BRANCH"
+          git push origin "HEAD:refs/heads/$BRANCH"
+          echo "head=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.COMMIT }}
+
+      - name: Set version
+        if: needs.version.outputs.version != ''
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: |  # shell
-          set -euo pipefail
-
-          # First release (x.y.0) of each version, from the minimum in the module manifest to the newest stable one
-          minimum=$(sed -nE "s/.*PowerShellVersion = '([0-9]+\.[0-9]+).*/\1/p" PoSh.FluidTemplateEngine.psd1)
-          versions=$(gh api --paginate 'repos/PowerShell/PowerShell/releases?per_page=100' \
-            --jq '.[] | select(.prerelease or .draft | not) | .tag_name | select(test("^v[0-9]+\\.[0-9]+\\.0$")) | ltrimstr("v")' |
-            jq -Rsc --arg minimum "$minimum" '
-              def parts: split(".") | map(tonumber);
-              split("\n") | map(select(. != "" and (parts[:2] >= ($minimum | parts)))) | unique_by(parts)')
-          echo "PowerShell versions: $versions"
-          echo "versions=$versions" >> "$GITHUB_OUTPUT"
+          VERSION: ${{ needs.version.outputs.version }}
+        run: .github/scripts/set-module-version.sh "$VERSION"
 
       - name: Setup .NET SDK
         uses: actions/setup-dotnet@v6
@@ -106,17 +117,18 @@ jobs:
           retention-days: 30
 
   test:
-    name: Test (${{ matrix.os }}, PowerShell ${{ matrix.powershell }})
+    name: Test (${{ matrix.os }})
     needs: build
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ ubuntu-latest, windows-latest, macos-latest ]
-        powershell: ${{ fromJSON(needs.build.outputs.powershell-versions) }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          ref: ${{ env.COMMIT }}
 
       - name: Download module artifact
         uses: actions/download-artifact@v8
@@ -124,107 +136,72 @@ jobs:
           name: PoSh.FluidTemplateEngine-module
           path: out/publish/PoSh.FluidTemplateEngine/
 
-      - name: Install PowerShell ${{ matrix.powershell }}
+      # Tests execute against the same build that will be released
+      - name: Run full test suite on each PowerShell version
         shell: pwsh
         env:
-          PWSH_VERSION: ${{ matrix.powershell }}
-        run: |  # powershell
-          $platform, $extension = switch ($env:RUNNER_OS) {
-            'Linux'   { 'linux', 'tar.gz' }
-            'macOS'   { 'osx', 'tar.gz' }
-            'Windows' { 'win', 'zip' }
-          }
-          $file = "powershell-$env:PWSH_VERSION-$platform-$($env:RUNNER_ARCH.ToLower()).$extension"
-          $url = "https://github.com/PowerShell/PowerShell/releases/download/v$env:PWSH_VERSION/$file"
-          $archive = Join-Path $env:RUNNER_TEMP $file
-          $target = Join-Path $env:RUNNER_TEMP 'pwsh'
-          Invoke-WebRequest -Uri $url -OutFile $archive -MaximumRetryCount 3 -RetryIntervalSec 5
+          GH_TOKEN: ${{ github.token }}
+        run: ./.github/scripts/Test-PowerShellVersions.ps1
 
-          if ($IsWindows) {
-            Expand-Archive -Path $archive -DestinationPath $target
-          } else {
-            New-Item -ItemType Directory -Path $target | Out-Null
-            tar -xzf $archive -C $target
-            chmod +x "$target/pwsh"
-          }
-          Add-Content -Path $env:GITHUB_PATH -Value $target
-
-      - name: Run full test suite
-        shell: pwsh
+  # Single check to require before merging, whatever jobs run above
+  result:
+    name: CI result
+    needs: [ version, build, test ]
+    if: always() && github.event_name != 'pull_request_target'
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+    env:
+      SUCCESS: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}
+    steps:
+      # This job only reports on the commit that triggered the run, not on a version commit added since
+      - name: Report result on the head commit
+        if: needs.version.outputs.head != '' && (github.event_name == 'workflow_dispatch' || needs.version.outputs.head != github.event.pull_request.head.sha)
         env:
-          PWSH_VERSION: ${{ matrix.powershell }}
-        run: |  # powershell
-          if ("$($PSVersionTable.PSVersion)" -ne $env:PWSH_VERSION) {
-            throw "Running on PowerShell $($PSVersionTable.PSVersion) instead of $env:PWSH_VERSION"
-          }
-          # Tests execute against the same build that will be released
-          ./run.ps1 -Mode Tests
+          GH_TOKEN: ${{ github.token }}
+          HEAD: ${{ needs.version.outputs.head }}
+        run: |  # shell
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD" --silent \
+            -f context='CI result' \
+            -f state="$([ "$SUCCESS" = "true" ] && echo success || echo failure)" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+      - name: Check jobs
+        run: |  # shell
+          echo "All jobs succeeded: $SUCCESS"
+          [ "$SUCCESS" = "true" ]
 
   prerelease:
     name: Create pre-release
-    needs: [ build, test ]
-    if: needs.build.outputs.version != ''
+    needs: [ version, build, test ]
+    if: github.event_name == 'pull_request_target' && needs.version.outputs.version != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
       actions: write
     env:
-      VERSION: ${{ needs.build.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Commit and tag version
-        run: |  # shell
-          set -euo pipefail
-
-          if git rev-parse -q --verify "refs/tags/$VERSION" > /dev/null; then
-            if [ "$(git rev-parse "$VERSION^")" != "$GITHUB_SHA" ]; then
-              echo "Tag $VERSION belongs to another commit: re-run all jobs to compute a new version" >&2
-              exit 1
-            fi
-            echo "Tag $VERSION already exists for this commit"
-            exit 0
-          fi
-
-          message="chore(release): set version to ${VERSION} [skip ci]"
-          files=(src/PoSh.FluidTemplateEngine.csproj PoSh.FluidTemplateEngine.psd1)
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          .github/scripts/set-module-version.sh "$VERSION"
-          git add "${files[@]}"
-          git commit --allow-empty -m "$message"
-          git tag "$VERSION"
-          git push origin "refs/tags/$VERSION"
-
-          # main may have moved since this run started: the tag stays on the tested commit
-          git fetch origin main
-          if [ "$(git rev-parse FETCH_HEAD)" != "$GITHUB_SHA" ]; then
-            git checkout --detach FETCH_HEAD
-            .github/scripts/set-module-version.sh "$VERSION"
-            git add "${files[@]}"
-            git diff --cached --quiet || git commit -m "$message"
-          fi
-          git push origin HEAD:refs/heads/main
-
       - name: Download module artifact
         uses: actions/download-artifact@v8
         with:
           name: PoSh.FluidTemplateEngine-module
-          path: out/publish/PoSh.FluidTemplateEngine/
+          path: module/
 
       - name: Create GitHub pre-release
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |  # shell
           set -euo pipefail
 
           archive="$RUNNER_TEMP/PoSh.FluidTemplateEngine-${VERSION}.zip"
-          (cd out/publish/PoSh.FluidTemplateEngine && zip -r "$archive" .)
+          (cd module && zip -r "$archive" .)
 
+          tagged=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$VERSION" --jq '.[] | select(.ref == "refs/tags/" + env.VERSION) | .object.sha')
+          if [ -n "$tagged" ] && [ "$tagged" != "$COMMIT" ]; then
+            echo "Tag $VERSION belongs to another commit: re-run all jobs to compute a new version" >&2
+            exit 1
+          fi
           if gh release view "$VERSION" > /dev/null 2>&1; then
             gh release upload "$VERSION" "$archive" --clobber
             exit 0
@@ -235,10 +212,55 @@ jobs:
           if latest=$(gh release view --json tagName --jq .tagName 2> /dev/null); then
             notes+=(--notes-start-tag "$latest")
           fi
-          gh release create "$VERSION" "$archive" --verify-tag --prerelease --title "$VERSION" "${notes[@]}"
+          gh release create "$VERSION" "$archive" --target "$COMMIT" --prerelease --title "$VERSION" "${notes[@]}"
 
       # A release created with GITHUB_TOKEN triggers no workflow, unlike an explicit dispatch
       - name: Request release approval
+        run: gh workflow run release.yml --ref "$VERSION"
+
+  update-pull-requests:
+    name: Update open pull requests
+    needs: [ version, build, test, prerelease ]
+    # After a merge that delivers a new build, the next version is only known once the pre-release exists
+    if: >-
+      !cancelled() && github.event_name == 'pull_request_target' && needs.test.result == 'success'
+      && (needs.version.outputs.version == '' || needs.prerelease.result == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+      actions: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Merge main, set the next version and start CI
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run release.yml --ref "$VERSION"
+        run: |  # shell
+          set -euo pipefail
+
+          cp -R .github/scripts "$RUNNER_TEMP/scripts"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          branches=$(gh pr list --base main --state open --limit 200 --json headRefName,isCrossRepository \
+            --jq '.[] | select(.isCrossRepository | not) | .headRefName')
+          for branch in $branches; do
+            echo "::group::$branch"
+            git checkout --quiet -B "$branch" "origin/$branch"
+            # One branch that cannot be updated must not block the others
+            if ! "$RUNNER_TEMP/scripts/update-branch.sh" "$branch"; then
+              echo "::warning::$branch conflicts with main and must be updated manually"
+            elif [ "$(git rev-parse HEAD)" = "$(git rev-parse "origin/$branch")" ]; then
+              echo "Already up to date"
+            elif git push origin "HEAD:refs/heads/$branch"; then
+              gh workflow run ci.yml --ref "$branch"
+            else
+              echo "::warning::$branch could not be pushed and must be updated manually"
+            fi
+            echo "::endgroup::"
+          done
