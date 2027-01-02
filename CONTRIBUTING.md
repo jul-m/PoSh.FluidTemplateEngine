@@ -71,8 +71,8 @@ Do not edit the version in the project file or the manifest: the CI workflow set
 Runs on pull requests and on pushes to `main`:
 
 1. **Build**: packages the module on Ubuntu and uploads it as an artifact.
-2. **Test**: runs the Pester tests against that artifact on Ubuntu, Windows and macOS, and on
-   PowerShell 7.4.0, the minimum version declared in the module manifest.
+2. **Test**: runs the Pester tests against that artifact on Ubuntu, Windows and macOS. Ubuntu
+   uses PowerShell 7.4.0, the minimum version declared in the module manifest.
 3. **Create pre-release**: only after merging a branch that delivers a new build (see
    [Branch Names](#branch-names)). Commits the new version to `main`, tags it, and creates a GitHub
    pre-release with the module ZIP and notes covering everything since the latest full release.

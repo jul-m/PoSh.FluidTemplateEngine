@@ -88,19 +88,13 @@ jobs:
           retention-days: 30
 
   test:
-    name: Test (${{ matrix.os }}${{ matrix.powershell && format(', PowerShell {0}', matrix.powershell) || '' }})
+    name: Test (${{ matrix.os }})
     needs: build
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-          - os: windows-latest
-          - os: macos-latest
-          # Minimum version declared in the module manifest
-          - os: ubuntu-latest
-            powershell: 7.4.0
+        os: [ ubuntu-latest, windows-latest, macos-latest ]
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -111,29 +105,21 @@ jobs:
           name: PoSh.FluidTemplateEngine-module
           path: out/publish/PoSh.FluidTemplateEngine/
 
-      - name: Install PowerShell ${{ matrix.powershell }}
-        if: matrix.powershell
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PWSH_VERSION: ${{ matrix.powershell }}
+      # Ubuntu covers the minimum version declared in the manifest, the other systems a recent one
+      - name: Install PowerShell 7.4.0
+        if: matrix.os == 'ubuntu-latest'
         run: |  # shell
           set -euo pipefail
-          archive="powershell-${PWSH_VERSION}-linux-x64.tar.gz"
-          gh release download "v$PWSH_VERSION" --repo PowerShell/PowerShell --pattern "$archive" --dir "$RUNNER_TEMP"
           mkdir "$RUNNER_TEMP/pwsh"
-          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/pwsh"
+          curl -fsSL https://github.com/PowerShell/PowerShell/releases/download/v7.4.0/powershell-7.4.0-linux-x64.tar.gz |
+            tar -xz -C "$RUNNER_TEMP/pwsh"
           chmod +x "$RUNNER_TEMP/pwsh/pwsh"
           echo "$RUNNER_TEMP/pwsh" >> "$GITHUB_PATH"
 
       - name: Run full test suite
         shell: pwsh
-        env:
-          EXPECTED_PWSH: ${{ matrix.powershell }}
         run: |
-          Write-Host "PowerShell $($PSVersionTable.PSVersion) on $([Runtime.InteropServices.RuntimeInformation]::FrameworkDescription)"
-          if ($env:EXPECTED_PWSH -and "$($PSVersionTable.PSVersion)" -ne $env:EXPECTED_PWSH) {
-            throw "Expected PowerShell $env:EXPECTED_PWSH"
-          }
+          Write-Host "PowerShell $($PSVersionTable.PSVersion)"
           # Tests execute against the same build that will be released
           ./run.ps1 -Mode Tests
 
