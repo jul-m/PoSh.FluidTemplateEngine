@@ -95,7 +95,11 @@ After each merge, the workflow builds and tests the merge commit, then:
 Pull requests from forks cannot be updated by the workflow: merge `main` into them manually. Their version is
 set in the build only, and the next pull request updates it in the repository.
 
-#### Branch protection
+#### Repository settings
+
+The default message of squash merges must be **Pull request title** (**Settings > General > Pull Requests > Allow
+squash merging**). Version commits contain `[skip ci]`, and so may the changelogs quoted by Dependabot: once
+copied to `main`, it would prevent the workflow from running after the merge.
 
 The ruleset of `main` must use these settings:
 

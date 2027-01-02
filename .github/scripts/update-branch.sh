@@ -12,8 +12,9 @@ set_version() {
   "$scripts/set-module-version.sh" "$1"
   git add "$csproj" PoSh.FluidTemplateEngine.psd1
 }
-# [dependabot skip] lets Dependabot keep rebasing its branch
-commit() { git commit --quiet -m "$1" -m "[dependabot skip]"; }
+# [skip ci]: the calling workflow tests this commit, and GitHub would create another run waiting for approval.
+# [dependabot skip]: lets Dependabot keep rebasing its branch.
+commit() { git commit --quiet -m "$1" -m "[skip ci] [dependabot skip]"; }
 
 message="chore: merge main into $branch"
 if ! git merge-base --is-ancestor origin/main HEAD; then

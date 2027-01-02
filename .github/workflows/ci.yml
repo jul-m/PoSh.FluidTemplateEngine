@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
     branches: [ main ]
-  # Merged pull requests
+  # Merged pull requests. Squash messages must not include the commit messages: version commits contain [skip ci].
   push:
     branches: [ main ]
   # Started by this workflow for the pull requests it updates
