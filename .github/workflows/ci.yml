@@ -3,10 +3,9 @@ name: CI
 on:
   pull_request:
     branches: [ main ]
-  # Merged pull requests. Unlike push, this event ignores the [skip ci] that version commits leave in squash messages.
-  pull_request_target:
+  # Merged pull requests. Squash messages must not include the commit messages: version commits contain [skip ci].
+  push:
     branches: [ main ]
-    types: [ closed ]
   # Started by this workflow for the pull requests it updates
   workflow_dispatch:
 
@@ -15,20 +14,16 @@ permissions:
 
 # Merges are processed one at a time so that two of them never release the same version
 concurrency:
-  group: ${{ github.event_name == 'pull_request_target' && 'ci-merge' || format('ci-{0}', github.run_id) }}
+  group: ${{ github.event_name == 'push' && 'ci-merge' || format('ci-{0}', github.run_id) }}
   queue: max
-
-env:
-  # Commit to build: the merge commit, or the one that triggered the run
-  COMMIT: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.merge_commit_sha || github.sha }}
 
 jobs:
   version:
     name: Version
-    if: github.event_name != 'pull_request_target' || github.event.pull_request.merged
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      pull-requests: read
     outputs:
       # Empty when the branch does not deliver a new build
       version: ${{ steps.version.outputs.version }}
@@ -38,13 +33,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          ref: ${{ env.COMMIT }}
           fetch-depth: 0
 
       - name: Compute version
         id: version
         env:
-          BRANCH: ${{ github.head_ref || github.event.pull_request.head.ref || github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           # The token is read-only for forks: their version is only set in the build
           UPDATE_BRANCH: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
@@ -52,6 +47,14 @@ jobs:
           set -euo pipefail
 
           echo "head=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            BRANCH=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq \
+              'map(select(.merged_at != null and .merge_commit_sha == env.GITHUB_SHA))[0].head.ref // ""')
+            if [ -z "$BRANCH" ]; then
+              echo "No merged pull request found for $GITHUB_SHA" >&2
+              exit 1
+            fi
+          fi
           if ! .github/scripts/delivers-build.sh "$BRANCH"; then
             echo "Branch $BRANCH does not deliver a new build"
             exit 0
@@ -87,8 +90,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-        with:
-          ref: ${{ env.COMMIT }}
 
       - name: Set version
         if: needs.version.outputs.version != ''
@@ -127,8 +128,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-        with:
-          ref: ${{ env.COMMIT }}
 
       - name: Download module artifact
         uses: actions/download-artifact@v8
@@ -147,7 +146,7 @@ jobs:
   result:
     name: CI result
     needs: [ version, build, test ]
-    if: always() && github.event_name != 'pull_request_target'
+    if: always() && github.event_name != 'push'
     runs-on: ubuntu-latest
     permissions:
       statuses: write
@@ -174,7 +173,7 @@ jobs:
   prerelease:
     name: Create pre-release
     needs: [ version, build, test ]
-    if: github.event_name == 'pull_request_target' && needs.version.outputs.version != ''
+    if: github.event_name == 'push' && needs.version.outputs.version != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -198,7 +197,7 @@ jobs:
           (cd module && zip -r "$archive" .)
 
           tagged=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$VERSION" --jq '.[] | select(.ref == "refs/tags/" + env.VERSION) | .object.sha')
-          if [ -n "$tagged" ] && [ "$tagged" != "$COMMIT" ]; then
+          if [ -n "$tagged" ] && [ "$tagged" != "$GITHUB_SHA" ]; then
             echo "Tag $VERSION belongs to another commit: re-run all jobs to compute a new version" >&2
             exit 1
           fi
@@ -212,7 +211,7 @@ jobs:
           if latest=$(gh release view --json tagName --jq .tagName 2> /dev/null); then
             notes+=(--notes-start-tag "$latest")
           fi
-          gh release create "$VERSION" "$archive" --target "$COMMIT" --prerelease --title "$VERSION" "${notes[@]}"
+          gh release create "$VERSION" "$archive" --target "$GITHUB_SHA" --prerelease --title "$VERSION" "${notes[@]}"
 
       # A release created with GITHUB_TOKEN triggers no workflow, unlike an explicit dispatch
       - name: Request release approval
@@ -223,7 +222,7 @@ jobs:
     needs: [ version, build, test, prerelease ]
     # After a merge that delivers a new build, the next version is only known once the pre-release exists
     if: >-
-      !cancelled() && github.event_name == 'pull_request_target' && needs.test.result == 'success'
+      !cancelled() && github.event_name == 'push' && needs.test.result == 'success'
       && (needs.version.outputs.version == '' || needs.prerelease.result == 'success')
     runs-on: ubuntu-latest
     permissions:
