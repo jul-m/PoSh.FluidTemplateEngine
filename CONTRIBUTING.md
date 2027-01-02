@@ -84,9 +84,9 @@ On each pull request:
 
 After each merge, the workflow builds and tests the merge commit, then:
 
-1. **Create pre-release**, only if the branch delivers a new build: creates a GitHub pre-release and its tag on the merge commit, with the module
-   ZIP and notes covering everything since the latest full release. Then starts the Release workflow for
-   that tag.
+1. **Create pre-release**, only if the branch delivers a new build: creates a GitHub pre-release and its tag on
+   the merge commit, with the module ZIP and notes covering everything since the latest full release. Then
+   starts the Release workflow for that tag.
 2. **Update open pull requests**: merges `main` into every other open pull request, sets the next version of
    those that deliver a new build, and runs their CI again. A branch that conflicts with `main`, or that
    GitHub refuses to update because it changes workflow files, is skipped with a warning: merge `main` into it
