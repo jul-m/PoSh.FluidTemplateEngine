@@ -118,6 +118,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: write
     env:
       VERSION: ${{ needs.build.outputs.version }}
     steps:
@@ -186,3 +187,9 @@ jobs:
             notes+=(--notes-start-tag "$latest")
           fi
           gh release create "$VERSION" "$archive" --verify-tag --prerelease --title "$VERSION" "${notes[@]}"
+
+      # A release created with GITHUB_TOKEN triggers no workflow, unlike an explicit dispatch
+      - name: Request release approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run release.yml --ref "$VERSION"

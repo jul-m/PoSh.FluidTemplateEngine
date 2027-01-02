@@ -75,14 +75,22 @@ Runs on pull requests and on pushes to `main`:
 3. **Create pre-release**: only after merging a branch that delivers a new build (see
    [Branch Names](#branch-names)). Commits the new version to `main`, tags it, and creates a GitHub
    pre-release with the module ZIP and notes covering everything since the latest full release.
+   Then starts the Release workflow for that tag.
 
 ### Release (`release.yml`)
 
-Maintainers publish a pre-release to the PowerShell Gallery from **Actions > Release > Run workflow**:
+Publishes a pre-release to the PowerShell Gallery. It starts automatically for each new pre-release and
+waits for a maintainer to approve the deployment to the `release` environment:
+
+- **Approve** to publish it as a full release.
+- **Reject** to keep it as a GitHub pre-release only. It can still be published later.
+
+To publish with a suffix such as `beta`, or to publish a tag later, start it manually from
+**Actions > Release > Run workflow**:
 
 1. Select the **tag** to publish under *Use workflow from*. Branches are rejected.
-2. Leave `prerelease-name` empty for a full release, or set a suffix such as `beta`.
-3. Approve the deployment to the `release` environment.
+2. Leave `prerelease-name` empty for a full release, or set the suffix.
+3. Approve the deployment.
 
 The workflow publishes the ZIP attached to the GitHub release, without rebuilding it:
 

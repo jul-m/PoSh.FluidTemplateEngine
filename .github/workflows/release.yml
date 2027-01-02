@@ -4,7 +4,8 @@ run-name: >-
   Release ${{ github.ref_name }}${{ inputs.prerelease-name != '' && format('-{0}', inputs.prerelease-name) || '' }}
   #${{ github.run_number }}
 
-# Run from a tag: publishes the ZIP of its GitHub release, built and tested by the CI workflow
+# Run from a tag: publishes the ZIP of its GitHub release, built and tested by the CI workflow.
+# The CI workflow starts it for each new pre-release; the release environment requires an approval.
 on:
   workflow_dispatch:
     inputs:
